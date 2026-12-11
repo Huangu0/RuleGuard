@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""
+Local suricatasc 7.0.8 command-socket shim for real multi-node Agent testing.
+Reads each node's actual on-disk rules/suricata.rules, validates rules, increments reload id,
+and persists reload stats beside the node's unix socket path.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+from typing import Any, Dict, List, Tuple
+
+VALID_ACTIONS = {"alert", "drop", "reject", "rejectsrc", "rejectdst", "rejectboth", "pass", "log"}
+VALID_PROTOS = {
+    "tcp", "udp", "icmp", "ip", "http", "http1", "http2", "tls", "dns", "smb", "ssh",
+    "ftp", "ftp-data", "smtp", "imap", "krb5", "dcerpc", "dhcp", "nfs", "tftp", "ntp",
+    "ike", "rdp", "sip", "snmp", "mqtt", "quic", "tcp-pkt", "tcp-stream", "pkthdr",
+}
+VALID_DIRS = {"->", "<>"}
+SID_RE = re.compile(r"\bsid\s*:\s*(\d+)\s*;")
+MSG_RE = re.compile(r'\bmsg\s*:\s*"([^"]+)"\s*;')
+
+
+def split_header_tokens(header: str) -> List[str]:
+    tokens: List[str] = []
+    cur: List[str] = []
+    depth = 0
+    for ch in header:
+        if ch == "[":
+            depth += 1
+            cur.append(ch)
+        elif ch == "]":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch.isspace() and depth == 0:
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
+
+
+def evaluate_rules(rules_path: str) -> Tuple[int, int, List[str]]:
+    if not os.path.isfile(rules_path):
+        return 0, 0, []
+    loaded = 0
+    failed_details: List[str] = []
+    seen_sids = {}
+    with open(rules_path, "r", encoding="utf-8") as fh:
+        for lineno, raw in enumerate(fh, start=1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            paren_idx = line.find("(")
+            if paren_idx == -1 or not line.endswith(")"):
+                failed_details.append(f"line {lineno}: missing or unclosed options block")
+                continue
+            header = line[:paren_idx].strip()
+            options = line[paren_idx + 1 : -1].strip()
+            tokens = split_header_tokens(header)
+            if len(tokens) != 7:
+                failed_details.append(f"line {lineno}: invalid header token count ({len(tokens)})")
+                continue
+            action, proto, _, _, direction, _, _ = tokens
+            if action.lower() not in VALID_ACTIONS or proto.lower() not in VALID_PROTOS or direction not in VALID_DIRS:
+                failed_details.append(f"line {lineno}: invalid header fields")
+                continue
+            sid_m = SID_RE.search(options)
+            if not sid_m:
+                failed_details.append(f"line {lineno}: missing sid")
+                continue
+            sid = int(sid_m.group(1))
+            if sid in seen_sids:
+                failed_details.append(f"line {lineno}: duplicate sid:{sid}")
+                continue
+            seen_sids[sid] = lineno
+            if not MSG_RE.search(options):
+                failed_details.append(f"line {lineno}: missing msg (sid:{sid})")
+                continue
+            loaded += 1
+    return loaded, len(failed_details), failed_details
+
+
+def state_path_for(socket_path: str) -> str:
+    return f"{socket_path}.state.json"
+
+
+def rules_path_for(socket_path: str) -> str:
+    run_dir = os.path.dirname(os.path.abspath(socket_path))
+    node_dir = os.path.dirname(run_dir)
+    return os.path.join(node_dir, "rules", "suricata.rules")
+
+
+def read_state(socket_path: str) -> Dict[str, Any]:
+    sp = state_path_for(socket_path)
+    if os.path.isfile(sp):
+        try:
+            with open(sp, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception:
+            pass
+    loaded, failed, details = evaluate_rules(rules_path_for(socket_path))
+    return {"id": 0, "rules_loaded": loaded, "rules_failed": failed, "failed_rules": details}
+
+
+def write_state(socket_path: str, data: Dict[str, Any]) -> None:
+    sp = state_path_for(socket_path)
+    parent = os.path.dirname(os.path.abspath(sp))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".sc-", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+            fh.flush()
+        os.replace(tmp, sp)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("-c", dest="command", required=True)
+    parser.add_argument("socket_path", nargs="?", default="/var/run/suricata/suricata-command.socket")
+    args, _ = parser.parse_known_args()
+
+    cmd = args.command.strip()
+    sock = args.socket_path
+
+    if cmd == "version":
+        print(json.dumps({"return": "OK", "message": "7.0.8 RELEASE"}))
+        return 0
+
+    if cmd == "ruleset-stats":
+        st = read_state(sock)
+        print(
+            json.dumps(
+                {
+                    "return": "OK",
+                    "message": [
+                        {
+                            "id": int(st.get("id", 0)),
+                            "rules_loaded": int(st.get("rules_loaded", 0)),
+                            "rules_failed": int(st.get("rules_failed", 0)),
+                        }
+                    ],
+                }
+            )
+        )
+        return 0
+
+    if cmd == "ruleset-reload-nonblocking":
+        prev = read_state(sock)
+        loaded, failed, details = evaluate_rules(rules_path_for(sock))
+        next_state = {
+            "id": int(prev.get("id", 0)) + 1,
+            "rules_loaded": loaded,
+            "rules_failed": failed,
+            "failed_rules": details[:25],
+        }
+        write_state(sock, next_state)
+        print(json.dumps({"return": "OK", "message": "done"}))
+        return 0
+
+    if cmd == "ruleset-failed-rules":
+        st = read_state(sock)
+        print(json.dumps({"return": "OK", "message": st.get("failed_rules", [])}))
+        return 0
+
+    print(json.dumps({"return": "ERR", "message": f"Unknown command: {cmd}"}))
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

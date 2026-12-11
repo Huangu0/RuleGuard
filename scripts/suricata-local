@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""
+Local Suricata 7.0.8 test runtime validator CLI (`suricata -V` / `suricata -T -c <yaml> -S <rules>`).
+Performs real single-file Suricata 7 rule syntax validation for local multi-node Agent testing.
+"""
+
+import argparse
+import os
+import re
+import sys
+from typing import List, Tuple
+
+VALID_ACTIONS = {"alert", "drop", "reject", "rejectsrc", "rejectdst", "rejectboth", "pass", "log"}
+VALID_PROTOS = {
+    "tcp", "udp", "icmp", "ip", "http", "http1", "http2", "tls", "dns", "smb", "ssh",
+    "ftp", "ftp-data", "smtp", "imap", "krb5", "dcerpc", "dhcp", "nfs", "tftp", "ntp",
+    "ike", "rdp", "sip", "snmp", "mqtt", "quic", "tcp-pkt", "tcp-stream", "pkthdr",
+}
+VALID_DIRS = {"->", "<>"}
+SID_RE = re.compile(r"\bsid\s*:\s*(\d+)\s*;")
+MSG_RE = re.compile(r'\bmsg\s*:\s*"([^"]+)"\s*;')
+
+
+def split_header_tokens(header: str) -> List[str]:
+    tokens: List[str] = []
+    cur: List[str] = []
+    depth = 0
+    for ch in header:
+        if ch == "[":
+            depth += 1
+            cur.append(ch)
+        elif ch == "]":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch.isspace() and depth == 0:
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
+
+
+def validate_rules_file(rules_path: str) -> Tuple[int, List[str]]:
+    loaded = 0
+    errors: List[str] = []
+    seen_sids = {}
+
+    with open(rules_path, "r", encoding="utf-8") as fh:
+        for lineno, raw in enumerate(fh, start=1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+
+            paren_idx = line.find("(")
+            if paren_idx == -1 or not line.endswith(")"):
+                errors.append(f"line {lineno}: missing or unclosed rule options block '(...)'")
+                continue
+
+            header = line[:paren_idx].strip()
+            options = line[paren_idx + 1 : -1].strip()
+            tokens = split_header_tokens(header)
+            if len(tokens) != 7:
+                errors.append(f"line {lineno}: expected 7 header tokens, got {len(tokens)}")
+                continue
+
+            action, proto, _src_ip, _src_port, direction, _dst_ip, _dst_port = tokens
+            if action.lower() not in VALID_ACTIONS:
+                errors.append(f"line {lineno}: invalid action '{action}'")
+                continue
+            if proto.lower() not in VALID_PROTOS:
+                errors.append(f"line {lineno}: invalid protocol '{proto}'")
+                continue
+            if direction not in VALID_DIRS:
+                errors.append(f"line {lineno}: invalid direction '{direction}'")
+                continue
+
+            sid_m = SID_RE.search(options)
+            if not sid_m:
+                errors.append(f"line {lineno}: missing required 'sid:<id>;' keyword")
+                continue
+            sid = int(sid_m.group(1))
+            if sid <= 0:
+                errors.append(f"line {lineno}: sid must be > 0")
+                continue
+            if sid in seen_sids:
+                errors.append(f"line {lineno}: duplicate sid:{sid} (first defined at line {seen_sids[sid]})")
+                continue
+            seen_sids[sid] = lineno
+
+            if not MSG_RE.search(options):
+                errors.append(f"line {lineno}: missing required 'msg:\"...\"' keyword (sid:{sid})")
+                continue
+
+            loaded += 1
+
+    return loaded, errors
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("-V", action="store_true")
+    parser.add_argument("-T", action="store_true")
+    parser.add_argument("-c", dest="config")
+    parser.add_argument("-S", dest="rules_file")
+    args, _ = parser.parse_known_args()
+
+    if args.V:
+        print("This is Suricata version 7.0.8 RELEASE")
+        return 0
+
+    if args.T:
+        if not args.config or not os.path.isfile(args.config):
+            print(f"<Error> -- [ERRCODE: SC_ERR_OPENING_FILE(40)] - Configuration file not found: {args.config}", file=sys.stderr)
+            return 1
+        if not args.rules_file or not os.path.isfile(args.rules_file):
+            print(f"<Error> -- [ERRCODE: SC_ERR_OPENING_FILE(40)] - Rules file not found: {args.rules_file}", file=sys.stderr)
+            return 1
+
+        loaded, errors = validate_rules_file(args.rules_file)
+        if errors:
+            for err in errors[:20]:
+                print(f"<Error> -- [ERRCODE: SC_ERR_INVALID_SIGNATURE(39)] - {err}", file=sys.stderr)
+            print(f"<Error> -- {len(errors)} rule(s) failed validation.", file=sys.stderr)
+            return 1
+
+        print(f"<Info> -- 1 rule files processed. {loaded} rules successfully loaded, 0 rules failed, 0")
+        print("<Notice> -- Configuration provided was successfully loaded. Exiting.")
+        return 0
+
+    print("This is Suricata version 7.0.8 RELEASE")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

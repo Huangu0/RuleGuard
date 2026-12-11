@@ -1,0 +1,6 @@
+{
+  "name": "RuleGuard — Suricata 规则集中管控平台",
+  "description": "面向多节点 Arkime + Suricata 7.x 集群的轻量级规则集中管控平台，支持开源规则源更新、规则屏蔽与修改、自定义规则语法校验与冲突检测、节点分组差异化发布、灰度与回滚及 suricatasc 实时生效监控。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

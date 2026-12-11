@@ -1,0 +1,10 @@
+{
+  "node_id": "node_2fbbeb73225b",
+  "current_release_id": "rel_b5a713c9223d",
+  "current_version": "v2026.12.11-001",
+  "current_sha256": "4c0958f7af118a2f2443f801116e34c9e09440b42c8730938b1979d8ed3f9a03",
+  "rules_loaded": 20,
+  "rules_failed": 0,
+  "reload_duration_ms": 640,
+  "updated_at": "2026-12-11T11:01:48.018422+00:00"
+}
